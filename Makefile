@@ -237,7 +237,7 @@ build-windows:
 	  -lws2_32 -lwinmm -lbcrypt -lcrypt32 -lpthread -static-libgcc \
 	  -o $(DIST)/$(PLUGIN_NAME)-windows-x64.hjp
 	@echo "  Windows: $(DIST)/$(PLUGIN_NAME)-windows-x64.hjp"
-$(OUT): $(SRC)
+$(OUT): $(SRC) src/ws_transport.h
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
 clean:
@@ -291,3 +291,9 @@ help:
 	@echo "    pacman -S mingw-w64-x86_64-libsodium  (任意: 音声暗号化)"
 	@echo "  (MSYS2: https://www.msys2.org/ からインストール)"
 	@echo ""
+
+
+.PHONY: test-transport
+test-transport:
+	$(CC) -std=gnu11 $(OPENSSL_CFLAGS) tests/ws_transport_test.c -o test-transport.exe $(OPENSSL_LDFLAGS)
+	./test-transport.exe

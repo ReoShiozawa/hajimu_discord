@@ -159,7 +159,7 @@ static int load_windows_ca_store(SSL_CTX *ctx) {
  * ========================================================================= */
 
 #define PLUGIN_NAME    "hajimu_discord"
-#define PLUGIN_VERSION "2.3.1"
+#define PLUGIN_VERSION "2.3.2"
 
 /* User-Agent (version auto-embedded) */
 #define DISCORD_USER_AGENT "User-Agent: DiscordBot (hajimu_discord, " PLUGIN_VERSION ")"
@@ -1001,27 +1001,8 @@ static void jb_raw(StrBuf *sb, const char *k, const char *raw) {
  * Section 7: Base64 Encoding (for WebSocket handshake)
  * ========================================================================= */
 
-static const char b64_table[] =
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-static char *base64_encode(const uint8_t *data, int len) {
-    int out_len = 4 * ((len + 2) / 3);
-    char *out = (char *)malloc(out_len + 1);
-    if (!out) { LOG_E("base64メモリ確保失敗"); return NULL; }
-    int i = 0, j = 0;
-    while (i < len) {
-        uint32_t a = i < len ? data[i++] : 0;
-        uint32_t b = i < len ? data[i++] : 0;
-        uint32_t c = i < len ? data[i++] : 0;
-        uint32_t triple = (a << 16) | (b << 8) | c;
-        out[j++] = b64_table[(triple >> 18) & 0x3F];
-        out[j++] = b64_table[(triple >> 12) & 0x3F];
-        out[j++] = (i > len + 1) ? '=' : b64_table[(triple >> 6) & 0x3F];
-        out[j++] = (i > len) ? '=' : b64_table[triple & 0x3F];
-    }
-    out[j] = '\0';
-    return out;
-}
+#include "ws_transport.h"
+static char *base64_encode(const uint8_t *data,int len) { return ws_base64(data,len); }
 
 /* =========================================================================
  * Section 8: HTTP Client (libcurl wrapper)
@@ -1286,10 +1267,8 @@ static int ws_connect(WsConn *ws, const char *host, int port, const char *path) 
 #endif
 
     ws->ssl = SSL_new(ws->ssl_ctx);
-    SSL_set_fd(ws->ssl, ws->fd);
-    SSL_set_tlsext_host_name(ws->ssl, host);
-
-    if (SSL_connect(ws->ssl) <= 0) {
+    if (!ws->ssl || SSL_set_fd(ws->ssl, ws->fd)!=1 ||
+        !ws_set_peer(ws->ssl,host) || SSL_connect(ws->ssl)<=0) {
         ERR_print_errors_fp(stderr);
         LOG_E("TLSハンドシェイク失敗");
         SSL_free(ws->ssl); ws->ssl = NULL;
@@ -1300,8 +1279,9 @@ static int ws_connect(WsConn *ws, const char *host, int port, const char *path) 
 
     /* WebSocket handshake */
     uint8_t nonce[16];
-    RAND_bytes(nonce, 16);
+    if (RAND_bytes(nonce, sizeof(nonce)) != 1) goto ws_fail;
     char *ws_key = base64_encode(nonce, 16);
+    if (!ws_key) goto ws_fail;
 
     char req[2048];
     int req_len = snprintf(req, sizeof(req),
@@ -1313,26 +1293,10 @@ static int ws_connect(WsConn *ws, const char *host, int port, const char *path) 
         "Sec-WebSocket-Version: 13\r\n"
         "\r\n",
         path, host, ws_key);
+    int upgrade_ok = req_len>=0 && (size_t)req_len<sizeof(req) &&
+        ws_write_all(ws->ssl,req,req_len) && ws_read_upgrade(ws->ssl,ws_key);
     free(ws_key);
-
-    if (SSL_write(ws->ssl, req, req_len) <= 0) {
-        LOG_E("WebSocketハンドシェイク送信失敗");
-        goto ws_fail;
-    }
-
-    /* Read HTTP response */
-    char resp_buf[4096];
-    int resp_len = SSL_read(ws->ssl, resp_buf, sizeof(resp_buf) - 1);
-    if (resp_len <= 0) {
-        LOG_E("WebSocketハンドシェイク応答なし");
-        goto ws_fail;
-    }
-    resp_buf[resp_len] = '\0';
-
-    if (!strstr(resp_buf, "101")) {
-        LOG_E("WebSocketアップグレード拒否: %.80s", resp_buf);
-        goto ws_fail;
-    }
+    if(!upgrade_ok) { LOG_E("WebSocket upgrade failed"); goto ws_fail; }
 
     /* Init zlib inflate stream */
     memset(&ws->zstrm, 0, sizeof(ws->zstrm));
@@ -1395,7 +1359,9 @@ static int ws_send_text(WsConn *ws, const char *data, int len) {
 
     /* Masking key */
     uint8_t mask[4];
-    RAND_bytes(mask, 4);
+    if (RAND_bytes(mask, sizeof(mask)) != 1) {
+        pthread_mutex_unlock(&g_bot.ws_write_mutex); return -1;
+    }
     memcpy(header + hlen, mask, 4);
     hlen += 4;
 
@@ -1410,8 +1376,7 @@ static int ws_send_text(WsConn *ws, const char *data, int len) {
     }
 
     int ret = 0;
-    if (SSL_write(ws->ssl, header, hlen) <= 0 ||
-        SSL_write(ws->ssl, payload, len) <= 0) {
+    if (!ws_write_all(ws->ssl,header,hlen) || !ws_write_all(ws->ssl,payload,len)) {
         ret = -1;
     }
     free(payload);
@@ -1424,106 +1389,67 @@ static int ws_send_text(WsConn *ws, const char *data, int len) {
 static int ws_send_pong(WsConn *ws, const uint8_t *data, int len) {
     if (!ws->connected || !ws->ssl) return -1;
     pthread_mutex_lock(&g_bot.ws_write_mutex);
-    uint8_t header[6];
-    header[0] = 0x80 | WS_OP_PONG;
-    header[1] = 0x80 | (uint8_t)(len < 125 ? len : 0);
-    uint8_t mask[4];
-    RAND_bytes(mask, 4);
-    memcpy(header + 2, mask, 4);
-    SSL_write(ws->ssl, header, 6);
-    if (len > 0 && data) {
-        uint8_t *masked = (uint8_t *)malloc(len);
-        for (int i = 0; i < len; i++) masked[i] = data[i] ^ mask[i & 3];
-        SSL_write(ws->ssl, masked, len);
-        free(masked);
+    uint8_t frame[6+125] = {0};
+    int ok = len >= 0 && len <= 125 && (len == 0 || data != NULL);
+    if (ok) ok = RAND_bytes(frame+2,4)==1;
+    if (ok) {
+        frame[0]=0x80 | WS_OP_PONG;
+        frame[1]=0x80 | (uint8_t)len;
+        for (int i=0;i<len;++i) frame[6+i]=data[i]^frame[2+(i&3)];
+        ok=ws_write_all(ws->ssl,frame,6+len);
     }
     pthread_mutex_unlock(&g_bot.ws_write_mutex);
-    return 0;
+    return ok ? 0 : -1;
 }
 
-/**
- * Read one WebSocket frame. Returns decompressed text payload.
- * Caller must free() the returned string.
- * Returns NULL on error/close.
- */
-static char *ws_read_message(WsConn *ws) {
-    if (!ws->connected || !ws->ssl) return NULL;
-
-    /* Accumulate fragments */
-    StrBuf raw; sb_init(&raw);
-    bool final = false;
-    int msg_opcode = 0;
-
-    while (!final) {
-        /* Read header (2 bytes min) */
-        uint8_t hdr[2];
-        int r = SSL_read(ws->ssl, hdr, 2);
-        if (r <= 0) { sb_free(&raw); return NULL; }
-
-        final = (hdr[0] & 0x80) != 0;
-        int opcode = hdr[0] & 0x0F;
-        if (opcode != 0) msg_opcode = opcode;
-        bool masked = (hdr[1] & 0x80) != 0;
-        uint64_t payload_len = hdr[1] & 0x7F;
-
-        if (payload_len == 126) {
-            uint8_t ext[2];
-            if (SSL_read(ws->ssl, ext, 2) < 2) { sb_free(&raw); return NULL; }
-            payload_len = ((uint64_t)ext[0] << 8) | ext[1];
-        } else if (payload_len == 127) {
-            uint8_t ext[8];
-            if (SSL_read(ws->ssl, ext, 8) < 8) { sb_free(&raw); return NULL; }
-            payload_len = 0;
-            for (int i = 0; i < 8; i++) payload_len = (payload_len << 8) | ext[i];
-        }
-
-        uint8_t mask_key[4] = {0};
-        if (masked) {
-            if (SSL_read(ws->ssl, mask_key, 4) < 4) { sb_free(&raw); return NULL; }
-        }
-
-        /* Read payload */
-        if (payload_len > 0) {
-            if (payload_len > 16 * 1024 * 1024) { /* 16MB max payload protection */
-                LOG_E("異常なペイロードサイズ: %llu bytes", (unsigned long long)payload_len);
-                sb_free(&raw);
-                return NULL;
-            }
-            uint8_t *buf = (uint8_t *)malloc((size_t)payload_len);
-            if (!buf) {
-                LOG_E("ペイロードメモリ確保失敗");
-                sb_free(&raw);
-                return NULL;
-            }            uint64_t read_total = 0;
-            while (read_total < payload_len) {
-                int chunk = (int)(payload_len - read_total);
-                if (chunk > WS_READ_BUF) chunk = WS_READ_BUF;
-                r = SSL_read(ws->ssl, buf + read_total, chunk);
-                if (r <= 0) { free(buf); sb_free(&raw); return NULL; }
-                read_total += r;
-            }
-            if (masked) {
-                for (uint64_t i = 0; i < payload_len; i++)
-                    buf[i] ^= mask_key[i & 3];
-            }
-            sb_appendn(&raw, (char *)buf, (int)payload_len);
-            free(buf);
-        }
-
-        /* Handle control frames immediately */
-        if (msg_opcode == WS_OP_PING) {
-            ws_send_pong(ws, (uint8_t *)raw.data, raw.len);
-            sb_free(&raw); sb_init(&raw);
-            final = false;
+/* Between fragments the peer may send ping/pong frames. Keep their payload
+ * and FIN bit separate from the application's in-progress message. */
+static char *ws_read_payload(WsConn *ws,int *length) {
+    enum { MAX_MESSAGE=16*1024*1024 };
+    char *out=NULL;
+    int used=0,capacity=0,started=0;
+    if(!ws->connected || !ws->ssl) return NULL;
+    for(;;){
+        uint8_t h[2];
+        if(!ws_read_exact(ws->ssl,h,2) || (h[0]&0x70) || (h[1]&0x80)) break;
+        int fin=!!(h[0]&0x80), op=h[0]&15;
+        uint64_t size=h[1]&127;
+        if(op&8){
+            uint8_t control[125];
+            if(!fin || size>sizeof(control) || !ws_read_exact(ws->ssl,control,(int)size)) break;
+            if(op==WS_OP_CLOSE) break;
+            if(op==WS_OP_PING && ws_send_pong(ws,control,(int)size)<0) break;
+            if(op!=WS_OP_PING && op!=WS_OP_PONG) break;
             continue;
         }
-        if (msg_opcode == WS_OP_CLOSE) {
-            LOG_I("Gatewayからclose frameを受信");
-            sb_free(&raw);
-            return NULL;
+        if(op==0 ? !started : (started || (op!=WS_OP_TEXT && op!=WS_OP_BIN))) break;
+        started=1;
+        if(size>=126){
+            int bytes=size==126?2:8; unsigned char ext[8];
+            if(!ws_read_exact(ws->ssl,ext,bytes)) break;
+            size=0;
+            for(int i=0;i<bytes;++i) size=(size<<8)|ext[i];
         }
+        if(size>(uint64_t)(MAX_MESSAGE-used)) break;
+        int next=used+(int)size;
+        if(next+1>capacity){
+            int cap=capacity?capacity:256;
+            while(cap<next+1) cap=cap>MAX_MESSAGE/2?MAX_MESSAGE+1:2*cap;
+            char *grown=(char *)realloc(out,(size_t)cap);
+            if(!grown) break;
+            out=grown; capacity=cap;
+        }
+        if(!ws_read_exact(ws->ssl,out+used,(int)size)) break;
+        used=next;
+        if(fin){out[used]=0; *length=used; return out;}
     }
+    free(out); return NULL;
+}
 
+static char *ws_read_message(WsConn *ws) {
+    StrBuf raw={0};
+    raw.data=ws_read_payload(ws,&raw.len);
+    if(!raw.data) return NULL;
     /* Decompress with zlib if zlib-stream is active */
     if (ws->zlib_init && raw.len >= 4 &&
         (uint8_t)raw.data[raw.len-1] == 0xFF &&
@@ -1545,6 +1471,9 @@ static char *ws_read_message(WsConn *ws) {
                 return NULL;
             }
             int have = ZLIB_CHUNK - (int)ws->zstrm.avail_out;
+            if (have > 16*1024*1024 - decompressed.len) {
+                sb_free(&raw); sb_free(&decompressed); return NULL;
+            }
             sb_appendn(&decompressed, (char *)ws->zbuf, have);
         } while (ws->zstrm.avail_out == 0);
 
@@ -2826,10 +2755,8 @@ static int voice_ws_connect_raw(WsConn *ws, const char *host, int port, const ch
 #endif
 
     ws->ssl = SSL_new(ws->ssl_ctx);
-    SSL_set_fd(ws->ssl, ws->fd);
-    SSL_set_tlsext_host_name(ws->ssl, host);
-
-    if (SSL_connect(ws->ssl) <= 0) {
+    if (!ws->ssl || SSL_set_fd(ws->ssl, ws->fd)!=1 ||
+        !ws_set_peer(ws->ssl,host) || SSL_connect(ws->ssl)<=0) {
         SSL_free(ws->ssl); ws->ssl = NULL;
         SSL_CTX_free(ws->ssl_ctx); ws->ssl_ctx = NULL;
         close(ws->fd); ws->fd = -1;
@@ -2838,8 +2765,9 @@ static int voice_ws_connect_raw(WsConn *ws, const char *host, int port, const ch
 
     /* WebSocket upgrade handshake */
     uint8_t nonce[16];
-    RAND_bytes(nonce, 16);
+    if (RAND_bytes(nonce, sizeof(nonce)) != 1) goto vws_fail;
     char *ws_key = base64_encode(nonce, 16);
+    if (!ws_key) goto vws_fail;
 
     char req[2048];
     int req_len = snprintf(req, sizeof(req),
@@ -2851,15 +2779,10 @@ static int voice_ws_connect_raw(WsConn *ws, const char *host, int port, const ch
         "Sec-WebSocket-Version: 13\r\n"
         "\r\n",
         path, host, ws_key);
+    int upgrade_ok = req_len>=0 && (size_t)req_len<sizeof(req) &&
+        ws_write_all(ws->ssl,req,req_len) && ws_read_upgrade(ws->ssl,ws_key);
     free(ws_key);
-
-    if (SSL_write(ws->ssl, req, req_len) <= 0) goto vws_fail;
-
-    char resp[4096];
-    int rlen = SSL_read(ws->ssl, resp, sizeof(resp) - 1);
-    if (rlen <= 0) goto vws_fail;
-    resp[rlen] = '\0';
-    if (!strstr(resp, "101")) goto vws_fail;
+    if(!upgrade_ok) { LOG_E("WebSocket upgrade failed"); goto vws_fail; }
 
     /* Voice WS does NOT use zlib */
     ws->zlib_init = false;
@@ -2876,73 +2799,8 @@ vws_fail:
 
 /* Read voice WS message (no zlib, plain text frames only) */
 static char *voice_ws_read(WsConn *ws) {
-    if (!ws->connected || !ws->ssl) return NULL;
-
-    StrBuf raw; sb_init(&raw);
-    bool final = false;
-    int msg_opcode = 0;
-
-    while (!final) {
-        uint8_t hdr[2];
-        int r = SSL_read(ws->ssl, hdr, 2);
-        if (r <= 0) { sb_free(&raw); return NULL; }
-
-        final = (hdr[0] & 0x80) != 0;
-        int opcode = hdr[0] & 0x0F;
-        if (opcode != 0) msg_opcode = opcode;
-        bool masked = (hdr[1] & 0x80) != 0;
-        uint64_t payload_len = hdr[1] & 0x7F;
-
-        if (payload_len == 126) {
-            uint8_t ext[2];
-            if (SSL_read(ws->ssl, ext, 2) < 2) { sb_free(&raw); return NULL; }
-            payload_len = ((uint64_t)ext[0] << 8) | ext[1];
-        } else if (payload_len == 127) {
-            uint8_t ext[8];
-            if (SSL_read(ws->ssl, ext, 8) < 8) { sb_free(&raw); return NULL; }
-            payload_len = 0;
-            for (int i = 0; i < 8; i++) payload_len = (payload_len << 8) | ext[i];
-        }
-
-        uint8_t mask_key[4] = {0};
-        if (masked) {
-            if (SSL_read(ws->ssl, mask_key, 4) < 4) { sb_free(&raw); return NULL; }
-        }
-
-        if (payload_len > 0) {
-            if (payload_len > 16 * 1024 * 1024) { sb_free(&raw); return NULL; }
-            uint8_t *buf = (uint8_t *)malloc((size_t)payload_len);
-            if (!buf) { sb_free(&raw); return NULL; }
-            uint64_t total = 0;
-            while (total < payload_len) {
-                int chunk = (int)(payload_len - total);
-                if (chunk > 4096) chunk = 4096;
-                r = SSL_read(ws->ssl, buf + total, chunk);
-                if (r <= 0) { free(buf); sb_free(&raw); return NULL; }
-                total += r;
-            }
-            if (masked) {
-                for (uint64_t i = 0; i < payload_len; i++)
-                    buf[i] ^= mask_key[i & 3];
-            }
-            sb_appendn(&raw, (char *)buf, (int)payload_len);
-            free(buf);
-        }
-
-        if (msg_opcode == WS_OP_PING) {
-            ws_send_pong(ws, (uint8_t *)raw.data, raw.len);
-            sb_free(&raw); sb_init(&raw);
-            final = false;
-            continue;
-        }
-        if (msg_opcode == WS_OP_CLOSE) {
-            sb_free(&raw);
-            return NULL;
-        }
-    }
-
-    sb_append_char(&raw, '\0');
-    return sb_detach(&raw);
+    int length;
+    return ws_read_payload(ws,&length);
 }
 
 /* Send voice identify (op 0) */

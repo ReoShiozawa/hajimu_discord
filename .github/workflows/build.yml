@@ -91,18 +91,21 @@ jobs:
         if: runner.os == 'Windows'
         uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: false
           install: >-
-            mingw-w64-x86_64-gcc make mingw-w64-x86_64-openssl
-            mingw-w64-x86_64-curl mingw-w64-x86_64-opus
-            mingw-w64-x86_64-libsodium
+            mingw-w64-ucrt-x86_64-gcc make mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-curl mingw-w64-ucrt-x86_64-opus
+            mingw-w64-ucrt-x86_64-libsodium mingw-w64-ucrt-x86_64-zlib
 
       - name: ビルド (Windows)
         if: runner.os == 'Windows'
         shell: msys2 {0}
         run: |
-          make HAJIMU_INCLUDE=include
+          make -B hajimu_discord.hjp HAJIMU_INCLUDE=include OPENSSL_PREFIX="$MINGW_PREFIX" \
+            OPUS_CFLAGS="-I$MINGW_PREFIX/include/opus" OPUS_LDFLAGS=-lopus \
+            SODIUM_CFLAGS="-I$MINGW_PREFIX/include" SODIUM_LDFLAGS=-lsodium
+          make test-transport OPENSSL_PREFIX="$MINGW_PREFIX"
           # ボイスチェック（警告のみ）
           if nm hajimu_discord.hjp 2>/dev/null | grep -q "hjp_no_voice_stub"; then
             echo "⚠️ ボイスチャンネル機能が無効です"
